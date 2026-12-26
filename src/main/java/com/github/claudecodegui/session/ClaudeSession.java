@@ -7,6 +7,7 @@ import com.github.claudecodegui.provider.claude.ClaudeSDKBridge;
 import com.github.claudecodegui.provider.codex.CodexSDKBridge;
 import com.github.claudecodegui.provider.grok.GrokSDKBridge;
 import com.github.claudecodegui.provider.common.MarkerCliBridge;
+import com.github.claudecodegui.provider.pi.PiCliBridge;
 import com.github.claudecodegui.provider.zcode.ZcodeSDKBridge;
 import com.github.claudecodegui.settings.CodemossSettingsService;
 import com.github.claudecodegui.settings.SessionSupplierCatalog;
@@ -77,6 +78,7 @@ public class ClaudeSession {
     // SDK bridges
     private final ClaudeSDKBridge claudeSDKBridge;
     private final CodexSDKBridge codexSDKBridge;
+    private final PiCliBridge piCliBridge;
 
     // Permission manager
     private final PermissionManager permissionManager = new PermissionManager();
@@ -301,6 +303,8 @@ public class ClaudeSession {
         this.project = project;
         this.claudeSDKBridge = claudeSDKBridge;
         this.codexSDKBridge = codexSDKBridge;
+        this.piCliBridge = cliBridges != null && cliBridges.get("pi") instanceof PiCliBridge bridge
+                ? bridge : null;
 
         // Initialize managers
         this.state = new com.github.claudecodegui.session.SessionState();
@@ -316,7 +320,7 @@ public class ClaudeSession {
         this.providerRouter = new SessionProviderRouter(
                 claudeSDKBridge, codexSDKBridge, cliBridges, this.grokSDKBridge, this.zcodeSDKBridge);
         this.steerService = new SessionSteerService(
-                claudeSDKBridge, codexSDKBridge, callbackFacade::notifySteerReceipt);
+                claudeSDKBridge, codexSDKBridge, this.piCliBridge, callbackFacade::notifySteerReceipt);
         this.sendService = new SessionSendService(
                 project,
                 state,
@@ -1517,7 +1521,7 @@ public class ClaudeSession {
             com.google.gson.JsonArray skills
     ) {
         String provider = state.getProvider();
-        if (!"claude".equals(provider) && !"codex".equals(provider)) {
+        if (!"claude".equals(provider) && !"codex".equals(provider) && !"pi".equals(provider)) {
             JsonObject receipt = new JsonObject();
             receipt.addProperty("steerId", steerId != null ? steerId : "");
             receipt.addProperty("sessionId", state.getSessionId() != null ? state.getSessionId() : "");
@@ -1533,6 +1537,18 @@ public class ClaudeSession {
             receipt.addProperty("sessionId", payloadSessionId);
             receipt.addProperty("threadId", threadId);
             receipt.addProperty("turnId", turnId);
+            receipt.addProperty("runtimeSessionEpoch", payloadEpoch);
+            receipt.addProperty("steerId", steerId);
+            receipt.addProperty("status", SteerReceiptMapper.REJECTED);
+            receipt.addProperty("reason", "no_active_turn");
+            callbackFacade.notifySteerReceipt(receipt);
+            return CompletableFuture.completedFuture(null);
+        }
+        if ("pi".equals(provider) && (payloadSessionId == null || payloadSessionId.isBlank()
+                || !payloadSessionId.equals(state.getSessionId())
+                || payloadEpoch == null || payloadEpoch.isBlank())) {
+            JsonObject receipt = new JsonObject();
+            receipt.addProperty("sessionId", payloadSessionId);
             receipt.addProperty("runtimeSessionEpoch", payloadEpoch);
             receipt.addProperty("steerId", steerId);
             receipt.addProperty("status", SteerReceiptMapper.REJECTED);
@@ -1617,17 +1633,24 @@ public class ClaudeSession {
     public CompletableFuture<Void> requestSteerCapabilities(String requestId) {
         String sessionId = state.getSessionId();
         String provider = state.getProvider();
-        if (!"claude".equals(provider) && !"codex".equals(provider)) {
+        if (!"claude".equals(provider) && !"codex".equals(provider) && !"pi".equals(provider)) {
             publishSteerCapabilities(sessionId, provider, requestId, false, null);
             return CompletableFuture.completedFuture(null);
         }
-        CompletableFuture<JsonObject> probe = "claude".equals(provider)
-                ? (claudeSDKBridge != null
+        CompletableFuture<JsonObject> probe;
+        if ("claude".equals(provider)) {
+            probe = claudeSDKBridge != null
                     ? claudeSDKBridge.getCapabilities(sessionId)
-                    : CompletableFuture.completedFuture(null))
-                : (codexSDKBridge != null
+                    : CompletableFuture.completedFuture(null);
+        } else if ("codex".equals(provider)) {
+            probe = codexSDKBridge != null
                     ? codexSDKBridge.getCapabilities(sessionId)
-                    : CompletableFuture.completedFuture(null));
+                    : CompletableFuture.completedFuture(null);
+        } else {
+            probe = piCliBridge != null
+                    ? piCliBridge.getCapabilities(sessionId)
+                    : CompletableFuture.completedFuture(null);
+        }
         return probe.handle((caps, error) -> {
             if (!Objects.equals(sessionId, state.getSessionId()) || !Objects.equals(provider, state.getProvider())) {
                 return null;

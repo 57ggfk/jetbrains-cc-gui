@@ -2,6 +2,7 @@ package com.github.claudecodegui.session;
 
 import com.github.claudecodegui.provider.claude.ClaudeSDKBridge;
 import com.github.claudecodegui.provider.codex.CodexSDKBridge;
+import com.github.claudecodegui.provider.pi.PiCliBridge;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.intellij.openapi.diagnostic.Logger;
@@ -31,9 +32,11 @@ public class SessionSteerService {
     /** Provider ids that can inject a steer into a live turn. */
     private static final String CLAUDE_PROVIDER = "claude";
     private static final String CODEX_PROVIDER = "codex";
+    private static final String PI_PROVIDER = "pi";
 
     private final ClaudeSDKBridge claudeSDKBridge;
     private final CodexSDKBridge codexSDKBridge;
+    private final PiCliBridge piCliBridge;
     private final Consumer<JsonObject> receiptSink;
 
     /** In-flight attempts by webview attempt id. */
@@ -46,12 +49,21 @@ public class SessionSteerService {
      * One dispatched attempt. Kept after acceptance so a retry under the same id
      * cannot enqueue a second copy. A terminal receipt or session replacement retires it.
      */
-    private record PendingSteer(String sessionId, String runtimeSessionEpoch, String threadId, String turnId) {
+    private record PendingSteer(
+            String provider,
+            String sessionId,
+            String runtimeSessionEpoch,
+            String threadId,
+            String turnId
+    ) {
         JsonObject scoped(JsonObject receipt) {
             if (threadId != null) {
                 receipt.addProperty("threadId", threadId);
                 receipt.addProperty("turnId", turnId);
                 receipt.addProperty("runtimeSessionEpoch", runtimeSessionEpoch);
+            } else if (PI_PROVIDER.equals(provider)) {
+                receipt.addProperty("runtimeSessionEpoch",
+                        runtimeSessionEpoch != null ? runtimeSessionEpoch : "");
             }
             return receipt;
         }
@@ -65,7 +77,7 @@ public class SessionSteerService {
     }
 
     public SessionSteerService(ClaudeSDKBridge claudeSDKBridge, Consumer<JsonObject> receiptSink) {
-        this(claudeSDKBridge, null, receiptSink);
+        this(claudeSDKBridge, null, null, receiptSink);
     }
 
     public SessionSteerService(
@@ -73,8 +85,18 @@ public class SessionSteerService {
             CodexSDKBridge codexSDKBridge,
             Consumer<JsonObject> receiptSink
     ) {
+        this(claudeSDKBridge, codexSDKBridge, null, receiptSink);
+    }
+
+    public SessionSteerService(
+            ClaudeSDKBridge claudeSDKBridge,
+            CodexSDKBridge codexSDKBridge,
+            PiCliBridge piCliBridge,
+            Consumer<JsonObject> receiptSink
+    ) {
         this.claudeSDKBridge = claudeSDKBridge;
         this.codexSDKBridge = codexSDKBridge;
+        this.piCliBridge = piCliBridge;
         this.receiptSink = receiptSink;
     }
 
@@ -152,7 +174,9 @@ public class SessionSteerService {
             String turnId,
             JsonArray skills
     ) {
-        if (!CLAUDE_PROVIDER.equals(provider) && !CODEX_PROVIDER.equals(provider)) {
+        if (!CLAUDE_PROVIDER.equals(provider)
+                && !CODEX_PROVIDER.equals(provider)
+                && !PI_PROVIDER.equals(provider)) {
             LOG.info("[SessionSteerService] Rejecting steer: provider=" + provider + " cannot steer");
             return CompletableFuture.completedFuture(
                     publish(rejected(sessionId, steerId, "unsupported_provider")));
@@ -162,13 +186,23 @@ public class SessionSteerService {
                     publish(rejected(sessionId, steerId, "invalid_session")));
         }
         boolean codex = CODEX_PROVIDER.equals(provider);
-        PendingSteer attempt = new PendingSteer(sessionId, runtimeSessionEpoch, codex ? threadId : null, turnId);
+        boolean pi = PI_PROVIDER.equals(provider);
+        PendingSteer attempt = new PendingSteer(
+                provider, sessionId, runtimeSessionEpoch,
+                codex ? threadId : null,
+                codex ? turnId : null);
         if (codex && (!sessionId.equals(threadId) || turnId == null || turnId.isBlank()
                 || runtimeSessionEpoch == null || runtimeSessionEpoch.isBlank())) {
             return CompletableFuture.completedFuture(
                     publish(attempt.scoped(rejected(sessionId, steerId, "no_active_turn"))));
         }
-        if ((!codex && claudeSDKBridge == null) || (codex && codexSDKBridge == null)) {
+        if (pi && (runtimeSessionEpoch == null || runtimeSessionEpoch.isBlank())) {
+            return CompletableFuture.completedFuture(
+                    publish(attempt.scoped(rejected(sessionId, steerId, "no_active_turn"))));
+        }
+        if ((!codex && !pi && claudeSDKBridge == null)
+                || (codex && codexSDKBridge == null)
+                || (pi && piCliBridge == null)) {
             LOG.info("[SessionSteerService] Rejecting steer: no live bridge for " + provider);
             return CompletableFuture.completedFuture(
                     publish(attempt.scoped(rejected(sessionId, steerId, "runtime_closed"))));
@@ -204,6 +238,9 @@ public class SessionSteerService {
                     ? codexSDKBridge.steerLive(
                             steerId, text, attachments, runtimeSessionEpoch, sessionId, threadId, turnId,
                             skills)
+                    : pi
+                    ? piCliBridge.steerLive(
+                            steerId, text, attachments, runtimeSessionEpoch, sessionId)
                     : claudeSDKBridge.steerLive(
                             steerId, text, attachments, sessionId, runtimeSessionEpoch);
         }
@@ -213,10 +250,10 @@ public class SessionSteerService {
                     publish(attempt.scoped(rejected(sessionId, steerId, "runtime_closed"))));
         }
         return dispatch.handle((result, error) -> {
-            if (codex && pending.get(steerId) != attempt) {
+            if ((codex || pi) && pending.get(steerId) != attempt) {
                 return null;
             }
-            if (error != null && !codex) {
+            if (error != null && !codex && !pi) {
                 LOG.warn("[SessionSteerService] steer dispatch failed: " + error.getMessage());
                 pending.remove(steerId, attempt);
                 publish(attempt.scoped(rejected(sessionId, steerId, "runtime_closed")));
@@ -239,7 +276,7 @@ public class SessionSteerService {
                 LOG.info("[SessionSteerService] steer " + steerId + " is unconfirmed");
             }
             JsonObject receipt = fromOutcome(sessionId, steerId, result, outcome);
-            if (codex && outcome.isUnconfirmed()) {
+            if ((codex || pi) && outcome.isUnconfirmed()) {
                 receipt.addProperty("deliveryUnconfirmed", true);
             }
             publish(attempt.scoped(receipt));

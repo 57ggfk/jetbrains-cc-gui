@@ -272,6 +272,53 @@ test('codex.getCapabilities and codex.steer bypass return clean done lines with 
   }
 });
 
+test('pi control commands bypass return clean done lines with no runtime', { timeout: 10_000 }, async () => {
+  const d = spawnSteerTestDaemon();
+  try {
+    await d.waitFor(m => m.type === 'daemon' && m.event === 'ready');
+    d.write(
+      { id: 'pi-caps', method: 'pi.getCapabilities', params: {
+        channelId: 'no-runtime', runtimeSessionEpoch: 'epoch-1', sessionId: 'session-1',
+      } },
+      { id: 'pi-steer', method: 'pi.steer', params: {
+        steerId: 'attempt-1', message: 'Use B', channelId: 'no-runtime',
+        runtimeSessionEpoch: 'epoch-1', sessionId: 'session-1',
+      } },
+      { id: 'pi-abort', method: 'pi.abortTurn', params: {
+        channelId: 'no-runtime', runtimeSessionEpoch: 'epoch-1', sessionId: 'session-1',
+      } },
+      { id: 'pi-reset', method: 'pi.resetRuntime', params: {
+        channelId: 'no-runtime', runtimeSessionEpoch: 'epoch-1',
+      } },
+    );
+    const caps = await d.waitFor(m => m.id === 'pi-caps' && m.done);
+    const steer = await d.waitFor(m => m.id === 'pi-steer' && m.done);
+    const abort = await d.waitFor(m => m.id === 'pi-abort' && m.done);
+    const reset = await d.waitFor(m => m.id === 'pi-reset' && m.done);
+
+    assert.equal(caps.success, true);
+    assert.equal(caps.result.steer, false, 'no runtime -> steer:false');
+    assert.equal(caps.line, undefined, 'capability done must not pollute stdout with a line tag');
+
+    assert.equal(steer.success, true);
+    assert.equal(steer.result.accepted, false);
+    assert.equal(steer.result.steerId, 'attempt-1');
+    assert.equal(steer.result.reason, 'runtime_closed');
+    assert.equal(steer.line, undefined, 'steer done must not pollute stdout with a line tag');
+    assert.equal(steer.type, undefined, 'done line is not a daemon event');
+
+    assert.equal(abort.success, true);
+    assert.equal(abort.result.stopped, false);
+    assert.equal(abort.line, undefined, 'abort done must not pollute stdout with a line tag');
+
+    assert.equal(reset.success, true);
+    assert.equal(reset.result.reset, 0);
+    assert.equal(reset.line, undefined, 'reset done must not pollute stdout with a line tag');
+  } finally {
+    await d.cleanup();
+  }
+});
+
 test('claude.getCapabilities does not hijack the active request id', { timeout: 10_000 }, async () => {
   const d = spawnSteerTestDaemon();
   try {

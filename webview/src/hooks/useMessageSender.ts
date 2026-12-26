@@ -692,8 +692,8 @@ export function useMessageSender({
       .map(([displayPath, absolutePath]) => ({ displayPath, absolutePath }));
     const payload = JSON.stringify({
       steerId: opts.steerId,
-      ...(currentProvider === 'codex' ? { provider: currentProvider } : {}),
-      ...(currentProvider === 'codex' && fileTags.length ? { fileTags } : {}),
+      ...(currentProvider === 'codex' || currentProvider === 'pi' ? { provider: currentProvider } : {}),
+      ...((currentProvider === 'codex' || currentProvider === 'pi') && fileTags.length ? { fileTags } : {}),
       text,
       ...(hasAttachments ? {
         attachments: attachments!.map(attachment => ({

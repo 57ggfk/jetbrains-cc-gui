@@ -29,6 +29,7 @@ import { createInterface } from 'readline';
 import { handleClaudeCommand } from './channels/claude-channel.js';
 import { handleCodexCommand } from './channels/codex-channel.js';
 import { handleGrokCommand } from './channels/grok-channel.js';
+import { handlePiCommand } from './channels/pi-channel.js';
 import { handleZcodeCommand } from './channels/zcode-channel.js';
 import { loadClaudeSdk, isClaudeSdkAvailable } from './utils/sdk-loader.js';
 import {
@@ -78,6 +79,15 @@ import {
   shutdownPersistentRuntimes as geminiShutdownPersistentRuntimes,
   getRuntimeSnapshot as getGeminiRuntimeSnapshot
 } from './services/gemini/persistent-agy-service.js';
+import {
+  sendMessagePersistent as piSendPersistent,
+  steerPersistent as piSteerPersistent,
+  getCapabilities as piGetCapabilities,
+  abortTurnPersistent as piAbortTurnPersistent,
+  resetRuntimePersistent as piResetRuntimePersistent,
+  shutdownPersistentRuntimes as piShutdownPersistentRuntimes,
+  getRuntimeSnapshot as getPiRuntimeSnapshot,
+} from './services/pi/persistent-pi-service.js';
 import {
   codexSendPersistent,
   codexExecutePlanPersistent,
@@ -460,6 +470,7 @@ async function processRequest(request, signal) {
         grok: getGrokRuntimeSnapshot(),
         zcode: getZcodeRuntimeSnapshot(),
         codex: getCodexRuntimeSnapshot(),
+        pi: getPiRuntimeSnapshot(),
       },
     });
     return;
@@ -480,6 +491,7 @@ async function processRequest(request, signal) {
         grok: getGrokRuntimeSnapshot(),
         zcode: getZcodeRuntimeSnapshot(),
         codex: getCodexRuntimeSnapshot(),
+        pi: getPiRuntimeSnapshot(),
       },
     });
     return;
@@ -492,6 +504,7 @@ async function processRequest(request, signal) {
     await zcodeShutdownPersistentRuntimes().catch(() => {});
     await geminiShutdownPersistentRuntimes().catch(() => {});
     await codexShutdownPersistentRuntimes().catch(() => {});
+    await piShutdownPersistentRuntimes().catch(() => {});
     sendDaemonEvent('shutdown', { reason: 'requested' });
     writeRawLine({ id: id || '0', done: true, success: true });
     isDaemonMode = false;
@@ -598,6 +611,10 @@ async function processRequest(request, signal) {
       providerResult = await codexReviewPersistent(stdinData);
     } else if (provider === 'codex' && command === 'preconnect') {
       await codexPreconnectPersistent(stdinData);
+    } else if (provider === 'pi' && command === 'send') {
+      providerResult = await piSendPersistent(stdinData);
+    } else if (provider === 'pi' && command === 'resetRuntime') {
+      await piResetRuntimePersistent(stdinData);
     } else {
       // Dispatch to the existing handlers for non-send commands.
       switch (provider) {
@@ -612,6 +629,9 @@ async function processRequest(request, signal) {
           break;
         case 'zcode':
           await handleZcodeCommand(command, [], stdinData);
+          break;
+        case 'pi':
+          await handlePiCommand(command, [], stdinData);
           break;
         default:
           throw new Error(`Unknown provider: ${provider}`);
@@ -764,7 +784,9 @@ async function runDaemonMain() {
     const codexBusy = codex.busy || codex.sessionCount > 0;
     const gemini = getGeminiRuntimeSnapshot();
     const geminiBusy = gemini.runtimeCount > 0 || gemini.activeTurnCount > 0;
-    if (claudeBusy || grokBusy || zcodeBusy || codexBusy || geminiBusy) return;
+    const pi = getPiRuntimeSnapshot();
+    const piBusy = pi.runtimeCount > 0 || pi.activeTurnCount > 0;
+    if (claudeBusy || grokBusy || zcodeBusy || codexBusy || geminiBusy || piBusy) return;
 
     idleShutdownInFlight = true;
     const shutdownGeneration = ++idleShutdownGeneration;
@@ -774,6 +796,7 @@ async function runDaemonMain() {
       await zcodeShutdownPersistentRuntimes().catch(() => {});
       await geminiShutdownPersistentRuntimes().catch(() => {});
       await codexShutdownPersistentRuntimes().catch(() => {});
+      await piShutdownPersistentRuntimes().catch(() => {});
       // Commands arriving during provider cleanup wait until every close has
       // finished, then resume on this daemon with fresh runtimes.
       if (shutdownGeneration !== idleShutdownGeneration) {
@@ -1093,6 +1116,93 @@ async function runDaemonMain() {
       return;
     }
 
+    // PI steer/capability/abort use the same bypass contract as Codex: the
+    // control command must reach a live RPC runtime while pi.send owns the
+    // request queue, and never owns activeRequestId itself.
+    if (request.method === 'pi.steer') {
+      const steerId = request.id || '0';
+      const params = request.params || {};
+      Promise.resolve()
+        .then(() => piSteerPersistent(params))
+        .then((result) => writeRawLine({
+          id: steerId,
+          done: true,
+          success: true,
+          result,
+        }))
+        .catch((e) => {
+          _originalStderrWrite(`[daemon] pi.steer error: ${e.message}\n`, 'utf8');
+          writeRawLine({
+            id: steerId,
+            done: true,
+            success: false,
+            result: {
+              accepted: false,
+              steerId: params.steerId,
+              reason: e?.code || e?.message || String(e),
+            },
+          });
+        });
+      return;
+    }
+
+    if (request.method === 'pi.getCapabilities') {
+      const capId = request.id || '0';
+      const params = request.params || {};
+      Promise.resolve()
+        .then(() => piGetCapabilities(params))
+        .then((result) => writeRawLine({
+          id: capId,
+          done: true,
+          success: true,
+          result,
+        }))
+        .catch((e) => {
+          _originalStderrWrite(`[daemon] pi.getCapabilities error: ${e.message}\n`, 'utf8');
+          writeRawLine({
+            id: capId,
+            done: true,
+            success: true,
+            result: { steer: false, reason: e?.message || String(e) },
+          });
+        });
+      return;
+    }
+
+    if (request.method === 'pi.abortTurn') {
+      const abortId = request.id || '0';
+      Promise.resolve()
+        .then(() => piAbortTurnPersistent(request.params || {}))
+        .then((result) => writeRawLine({ id: abortId, done: true, success: true, result }))
+        .catch((e) => {
+          _originalStderrWrite(`[daemon] pi.abortTurn error: ${e.message}\n`, 'utf8');
+          writeRawLine({
+            id: abortId,
+            done: true,
+            success: false,
+            error: e?.message || String(e),
+          });
+        });
+      return;
+    }
+
+    if (request.method === 'pi.resetRuntime') {
+      const resetId = request.id || '0';
+      Promise.resolve()
+        .then(() => piResetRuntimePersistent(request.params || {}))
+        .then((result) => writeRawLine({ id: resetId, done: true, success: true, result }))
+        .catch((e) => {
+          _originalStderrWrite(`[daemon] pi.resetRuntime error: ${e.message}\n`, 'utf8');
+          writeRawLine({
+            id: resetId,
+            done: true,
+            success: false,
+            error: e?.message || String(e),
+          });
+        });
+      return;
+    }
+
     if (request.method === 'grok.setPermissionMode') {
       const switchId = request.id || '0';
       if (!request.id) {
@@ -1330,6 +1440,7 @@ async function runDaemonMain() {
       await zcodeShutdownPersistentRuntimes();
       await geminiShutdownPersistentRuntimes();
       await codexShutdownPersistentRuntimes();
+      await piShutdownPersistentRuntimes();
     } catch (e) {
       _originalStderrWrite(`[daemon] Failed to shutdown persistent runtimes: ${e.message}\n`, 'utf8');
     }
